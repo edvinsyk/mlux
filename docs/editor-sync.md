@@ -15,7 +15,8 @@ cp editors/nvim/plugin/mlux.lua ~/.config/nvim/plugin/
 mlux --help
 ```
 
-Look for `--socket`. Put Cargo's bin directory on PATH in both the editor
+Look for `--socket` and `--wait-for-editor`. When upgrading, update both the
+binary and the Lua plugin. Put Cargo's bin directory on PATH in both the editor
 and the preview environment. If you use NVIM_APPNAME, copy the Lua file to
 the plugin directory under `:echo stdpath('config')` instead. Alternatively,
 add the absolute path of `editors/nvim` to your runtimepath in init.lua.
@@ -26,7 +27,9 @@ Restart Neovim, open a Markdown buffer, and run **:MluxRex**. The plugin
 uses REX_BLOCK and runs `rex split -b <block> --split=right` in the same
 tab. Set REX_BIN to the Rex CLI path if it isn't on PATH. The viewer must
 run on the same host as Neovim, with access to the same filesystem.
-No session is created or renamed.
+No session is created or renamed. The plugin passes `--wait-for-editor`, so
+the first Typst build uses the current buffer, even if an older file with
+the same name exists on disk.
 
 Move down a long document, type a heading without saving, then resize the
 pane. The heading should remain visible. **:MluxStop** detaches the current
@@ -73,7 +76,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
 
 - `update` replaces the entire in-memory document and moves to the specified
   line. Empty text is valid. The file path supplies the initial content
-  and resource directory. A missing file starts empty. No saves are needed.
+  and resource directory by default. A missing file starts empty. Add
+  `--wait-for-editor` to skip reading the source file and wait up to 15 seconds
+  for an initial `update`. A cursor alone cannot start that first build.
+  The file path still supplies the resource directory. No saves are needed.
 - `cursor` changes the viewport without calling Typst. The viewer indexes
   the existing Markdown offsets on rendered lines, falling back to block
   starts. Wrapped lines use their first baseline. Unmapped lines follow
@@ -89,15 +95,33 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
   Local document navigation is pinned to the original path. Reload and
   resize retain the current buffer. Start a regular viewer for disk watching.
 
-Neovim coalesces cursor movements over 20 ms and waits 140 ms after edits
-before sending a snapshot. The viewer batches messages, skips unchanged
-snapshots and uses the ordinary double-buffered reload and tile cache.
-Edits still require a Typst build. During a build, messages wait until
-the viewer returns to its event loop.
+## How updates reach the viewer
+
+Neovim batches cursor movements over 20 ms. It sends a snapshot after
+140 ms without an edit, or after 500 ms of continuous typing. Moving the
+cursor updates the line included in that snapshot without delaying it.
+
+The viewer stays single-threaded so that it can fork the Typst renderer.
+
+- `src/viewer/editor/transport.rs` owns the Unix listener, client and JSON
+  framing. Each read has a byte and iteration budget.
+- `src/viewer/editor.rs` keeps the latest pending snapshot and cursor
+  together. It handles duplicate snapshots as cursor moves and indexes
+  the rendered lines once per build.
+- `src/viewer/mod.rs` owns the active Markdown. While waiting for renderer
+  metadata it collects edits and handles quit requests. It lets the current
+  build finish before applying the latest pending edit, so repeated edits
+  cannot continually restart a slow build. A changed snapshot uses the
+  existing double-buffered reload and tile cache. Typst still lays out
+  the full document on each such build.
 
 ## Verification
 
-Run `cargo test --locked` for the Rust suite. Run `cargo build --locked`
+Run `cargo test --locked` for the Rust suite. Run
+`nvim --headless -u NONE -l tests/editor_client.lua` to test Neovim's
+scheduling and session lifecycle with a stubbed transport.
+
+Run `cargo build --locked`
 then `python3 tests/editor_sync.py` from the repository root with Neovim
 on PATH. The smoke test substitutes a Rex command that checks arguments
 and opens a pseudo-terminal. It exercises the real socket, Neovim, Typst

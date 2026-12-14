@@ -60,6 +60,10 @@ struct Cli {
     #[arg(long, conflicts_with = "watch")]
     socket: Option<PathBuf>,
 
+    /// Wait for the first editor snapshot instead of reading the file
+    #[arg(long, requires = "socket")]
+    wait_for_editor: bool,
+
     /// Disable Landlock filesystem sandbox (Linux only; fork is always used)
     #[arg(long, global = true)]
     no_sandbox: bool,
@@ -261,19 +265,23 @@ fn main() {
         build_input_source(cli.input.or(render_input_path))
     };
 
-    let markdown = match input_source.read_all() {
-        Ok(md) => md,
-        Err(e)
-            if cli.socket.is_some()
-                && e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            String::new()
-        }
-        Err(e) => {
-            eprintln!("Error: {e:#}");
-            std::process::exit(1);
-        }
+    let markdown = if cli.wait_for_editor {
+        None
+    } else {
+        Some(match input_source.read_all() {
+            Ok(md) => md,
+            Err(e)
+                if cli.socket.is_some()
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                String::new()
+            }
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                std::process::exit(1);
+            }
+        })
     };
 
     // Build AppContext: shared initialization for both modes.
@@ -303,7 +311,7 @@ fn main() {
         Some(Command::Render { output, dump, .. }) => cmd_render(
             app,
             &input_source,
-            markdown,
+            markdown.expect("render mode always reads its input"),
             base_dir,
             file_path,
             output,

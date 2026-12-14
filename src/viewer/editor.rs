@@ -1,150 +1,85 @@
-//! One local editor per preview. Keep all I/O nonblocking and single-threaded:
-//! the viewer forks a fresh sandboxed renderer on every rebuild.
-use std::fs;
-use std::io::{self, BufRead, BufReader};
-use std::num::NonZeroUsize;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+//! Editor follow state and mapping from Markdown source lines to the viewport.
+//! Transport framing and Unix socket lifetime live in a separate module.
+mod transport;
 
 use crate::frame::VisualLine;
-use serde::Deserialize;
+use std::io;
+use std::path::Path;
 
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+struct Batch {
+    line: Option<usize>,
+    text: Option<String>,
+    quit: bool,
+}
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum Request {
-    Cursor { line: NonZeroUsize },
-    Update { line: NonZeroUsize, text: String },
+/// The viewer consumes an atomic snapshot, never a cursor for a newer
+/// document applied to an older map. Keep at most one pending update.
+pub(super) enum Action {
+    Idle,
+    Cursor(usize),
+    Replace(String),
     Quit,
 }
 
 #[derive(Default)]
-pub(super) struct Batch {
-    pub line: Option<usize>,
-    pub text: Option<String>,
-    pub quit: bool,
+struct Follow {
+    line: Option<usize>,
+    pending: Batch,
+}
+
+impl Follow {
+    fn queue(&mut self, batch: Batch) {
+        if batch.text.is_some() {
+            self.pending.text = batch.text;
+        }
+        self.pending.line = batch.line.or(self.pending.line);
+        self.pending.quit |= batch.quit;
+    }
+
+    fn take(&mut self, current: Option<&str>) -> Action {
+        let batch = std::mem::take(&mut self.pending);
+        if batch.quit {
+            return Action::Quit;
+        }
+        self.line = batch.line.or(self.line);
+        if let Some(text) = batch.text
+            && current != Some(text.as_str())
+        {
+            return Action::Replace(text);
+        }
+        batch.line.map_or(Action::Idle, Action::Cursor)
+    }
 }
 
 pub(super) struct Editor {
-    listener: UnixListener,
-    identity: (u64, u64),
-    client: Option<Client>,
-    pub line: Option<usize>,
+    server: transport::Server,
+    follow: Follow,
 }
 
 impl Editor {
     pub fn bind(path: &Path) -> anyhow::Result<Self> {
-        let parent = fs::metadata(path.parent().unwrap_or(Path::new("")))?;
-        // SAFETY: geteuid has no preconditions.
-        anyhow::ensure!(
-            parent.uid() == unsafe { libc::geteuid() } && parent.mode() & 0o077 == 0,
-            "use an owned private directory (mode 0700) for --socket"
-        );
-        let listener = UnixListener::bind(path)?;
-        let meta = fs::symlink_metadata(path)?;
-        let editor = Self {
-            listener,
-            identity: (meta.dev(), meta.ino()),
-            client: None,
-            line: None,
-        };
-        editor.listener.set_nonblocking(true)?;
-        Ok(editor)
+        Ok(Self {
+            server: transport::Server::bind(path)?,
+            follow: Follow::default(),
+        })
     }
 
-    pub fn poll(&mut self) -> io::Result<Batch> {
-        if self.client.is_none() {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    self.client = Some(Client::new(stream));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Batch::default()),
-                Err(e) => return Err(e),
-            }
-        }
-        let client = self.client.as_mut().unwrap();
-        let batch = client.read_batch();
-        if client.closed {
-            self.client = None;
-        }
-        self.line = batch.line.or(self.line);
-        Ok(batch)
-    }
-}
-
-struct Client {
-    reader: BufReader<UnixStream>,
-    frame: Vec<u8>,
-    closed: bool,
-}
-
-impl Client {
-    fn new(stream: UnixStream) -> Self {
-        Self {
-            reader: BufReader::new(stream),
-            frame: Vec::new(),
-            closed: false,
-        }
+    pub fn line(&self) -> Option<usize> {
+        self.follow.line
     }
 
-    fn read_batch(&mut self) -> Batch {
-        let mut batch = Batch::default();
-        // Limit work even if a producer writes continuously. A cursor following
-        // an update supersedes its line, never its pending text.
-        let reader = &mut self.reader;
-        let mut budget = 1024 * 1024;
-        for _ in 0..1024 {
-            let bytes = match reader.fill_buf() {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Ok([]) | Err(_) => {
-                    self.closed = true;
-                    break;
-                }
-                Ok(bytes) => bytes,
-            };
-            let n = bytes
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(bytes.len(), |i| i + 1);
-            if self.frame.len() + n > MAX_FRAME {
-                self.closed = true;
-                break;
-            }
-            self.frame.extend_from_slice(&bytes[..n]);
-            reader.consume(n);
-            if self.frame.ends_with(b"\n") {
-                match serde_json::from_slice(&self.frame) {
-                    Ok(Request::Cursor { line }) => batch.line = Some(line.get()),
-                    Ok(Request::Update { line, text }) => {
-                        batch.line = Some(line.get());
-                        batch.text = Some(text);
-                    }
-                    Ok(Request::Quit) => batch.quit = true,
-                    Err(_) => log::warn!("invalid editor message"),
-                }
-                self.frame.clear();
-            }
-            if n >= budget || batch.quit {
-                break;
-            }
-            budget -= n;
-        }
-        batch
+    /// Keep draining the socket during compilation. Do not restart a slow
+    /// build on every keystroke or sustained edits could starve the renderer.
+    pub fn collect(&mut self) -> io::Result<bool> {
+        let batch = self.server.read()?;
+        self.follow.queue(batch);
+        Ok(self.follow.pending.quit)
     }
-}
 
-impl Drop for Editor {
-    fn drop(&mut self) {
-        if let Ok(addr) = self.listener.local_addr()
-            && let Some(path) = addr.as_pathname()
-            && let Ok(meta) = fs::symlink_metadata(path)
-            && (meta.dev(), meta.ino()) == self.identity
-        {
-            let _ = fs::remove_file(path);
-        }
+    pub fn poll(&mut self, current: Option<&str>) -> io::Result<Action> {
+        self.collect()?;
+        Ok(self.follow.take(current))
     }
 }
 
@@ -183,48 +118,45 @@ impl LineMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
-    fn pair() -> (Client, UnixStream) {
-        let (reader, writer) = UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
-        (Client::new(reader), writer)
+    #[test]
+    fn updates_received_during_a_build_remain_atomic() {
+        let mut follow = Follow::default();
+        for (line, text) in [(1, "old"), (2, "new")] {
+            follow.queue(Batch {
+                line: Some(line),
+                text: Some(text.into()),
+                quit: false,
+            });
+        }
+        follow.queue(Batch {
+            line: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(follow.line, None);
+        assert!(matches!(follow.take(Some("old")), Action::Replace(s) if s == "new"));
+        assert_eq!(follow.line, Some(3));
+        assert!(matches!(follow.take(Some("new")), Action::Idle));
     }
 
     #[test]
-    fn fragmented_snapshots_coalesce_without_losing_text() {
-        let (mut client, mut tx) = pair();
-        tx.write_all(br#"{"op":"update","line":2,"text":"a\n"#)
-            .unwrap();
-        assert!(client.read_batch().line.is_none());
-        tx.write_all("å\"}\n{\"op\":\"cursor\",\"line\":3}\n".as_bytes())
-            .unwrap();
-        let batch = client.read_batch();
-        assert_eq!(batch.text.as_deref(), Some("a\nå"));
-        assert_eq!(batch.line, Some(3));
-        assert!(!client.closed);
-        drop(tx);
-        assert!(client.read_batch().line.is_none());
-        assert!(client.closed);
-    }
-
-    #[test]
-    fn invalid_messages_do_not_block_later_frames() {
-        let (mut client, mut tx) = pair();
-        tx.write_all(b"oops\n{\"op\":\"cursor\",\"line\":0}\n{\"op\":\"quit\"}\n")
-            .unwrap();
-        let batch = client.read_batch();
-        assert!(batch.quit);
-        assert_eq!(batch.line, None);
-    }
-
-    #[test]
-    fn overlong_frame_disconnects_client() {
-        let (mut client, mut tx) = pair();
-        client.frame.resize(MAX_FRAME, b'x');
-        tx.write_all(b"\n").unwrap();
-        assert!(client.read_batch().text.is_none());
-        assert!(client.closed);
+    fn empty_first_snapshot_and_duplicate_have_distinct_effects() {
+        let mut follow = Follow::default();
+        let empty = || Batch {
+            text: Some(String::new()),
+            line: Some(1),
+            quit: false,
+        };
+        follow.queue(empty());
+        assert!(matches!(follow.take(None), Action::Replace(s) if s.is_empty()));
+        follow.queue(empty());
+        assert!(matches!(follow.take(Some("")), Action::Cursor(1)));
+        follow.queue(empty());
+        follow.queue(Batch {
+            quit: true,
+            ..Default::default()
+        });
+        assert!(matches!(follow.take(None), Action::Quit));
     }
 
     #[test]

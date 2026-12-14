@@ -4,6 +4,7 @@ vim.g.loaded_mlux_sync = true
 
 local api, uv = vim.api, vim.uv
 local sessions = {}
+local cursor_ms, edit_ms, max_edit_ms = 20, 140, 500
 
 local function stop(s)
   if sessions[s.buf] ~= s then return end
@@ -28,6 +29,7 @@ end
 
 local function sync(s)
   if sessions[s.buf] ~= s or not s.channel then return end
+  s.pending_tick, s.dirty_since = nil, nil
   local tick = api.nvim_buf_get_changedtick(s.buf)
   local msg = { op = "cursor", line = s.line }
   if s.tick ~= tick then
@@ -49,6 +51,25 @@ local function sync(s)
     return
   end
   s.tick, s.sent = tick, s.line
+end
+
+-- Cursor movement must never restart an edit timer. Bound the debounce
+-- during sustained typing, and always sample the latest cursor at send time.
+local function schedule(s)
+  if api.nvim_get_current_buf() == s.buf then s.line = api.nvim_win_get_cursor(0)[1] end
+  if not s.channel then return end -- connect() sends a complete snapshot
+  local tick = api.nvim_buf_get_changedtick(s.buf)
+  local delay = cursor_ms
+  if tick ~= s.tick then
+    if tick == s.pending_tick then return end
+    s.pending_tick = tick
+    local now = uv.now()
+    s.dirty_since = s.dirty_since or now
+    delay = math.min(edit_ms, math.max(0, max_edit_ms - (now - s.dirty_since)))
+  elseif s.timer:is_active() or s.line == s.sent then
+    return
+  end
+  s.timer:start(delay, 0, vim.schedule_wrap(function() sync(s) end))
 end
 
 local function connect(s, retries)
@@ -88,7 +109,7 @@ local function start(path)
     if file == "" then file = vim.fn.getcwd() .. "/untitled.md" end
     argv = { vim.env.REX_BIN or "rex", "split", "-b", vim.env.REX_BLOCK,
       "--split=right", "-c", vim.fn.getcwd(), "--label", "mlux", "--",
-      vim.fn.exepath("mlux") ~= "" and vim.fn.exepath("mlux") or "mlux", "--socket", s.path, file }
+      vim.fn.exepath("mlux") ~= "" and vim.fn.exepath("mlux") or "mlux", "--socket", s.path, "--wait-for-editor", file }
   end
   sessions[buf] = s
   s.group = api.nvim_create_augroup("mlux_" .. buf, {})
@@ -96,14 +117,7 @@ local function start(path)
   api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "TextChanged", "TextChangedI",
     "TextChangedP", "InsertLeave", "BufEnter", "BufWritePost" }, {
     buffer = buf, group = s.group,
-    callback = function()
-      if api.nvim_get_current_buf() == buf then s.line = api.nvim_win_get_cursor(0)[1] end
-      if api.nvim_buf_get_changedtick(buf) ~= s.tick then
-        s.timer:start(140, 0, vim.schedule_wrap(function() sync(s) end))
-      elseif not s.timer:is_active() then
-        s.timer:start(20, 0, vim.schedule_wrap(function() sync(s) end))
-      end
-    end,
+    callback = function() schedule(s) end,
   })
   api.nvim_create_autocmd("BufUnload", {
     group = s.group, buffer = buf, callback = function() stop(s) end,

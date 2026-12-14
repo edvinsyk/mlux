@@ -17,7 +17,7 @@ def split(args):
     assert args[:8] == ["split", "-b", "block:123", "--split=right", "-c",
                         cwd, "--label", "mlux"], args
     assert args[8:11] == ["--", str(Path(cwd, "target/debug/mlux").resolve()), "--socket"]
-    assert args[12:] == [os.environ["DOC"]]
+    assert args[12:] == ["--wait-for-editor", os.environ["DOC"]]
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480))
@@ -54,14 +54,14 @@ local lines = {}
 for i=1,80 do vim.list_extend(lines, {"# Heading å " .. i, ""}) end
 vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
 vim.cmd.MluxRex()
-wait_for("fork build complete.-fork build complete")
+wait_for("fork build complete")
 vim.api.nvim_win_set_cursor(0, {101, 0})
 vim.cmd("doautocmd CursorMoved")
 wait_for("editor line 101 %-> y=[1-9]")
-assert(select(2,log():gsub("building tiled document","")) == 2)
+assert(select(2,log():gsub("building tiled document","")) == 1)
 vim.api.nvim_buf_set_lines(0, 0, 1, false, {"# Changed while unsaved"})
 vim.cmd("doautocmd TextChangedI")
-wait_for("fork build complete.-fork build complete.-fork build complete")
+wait_for("fork build complete.-fork build complete")
 vim.cmd.MluxStop()
 assert(vim.wait(5000, function() return vim.fn.filereadable(vim.env.DONE) == 1 end))
 """

@@ -100,10 +100,11 @@ pub fn run(
 }
 
 /// Run the viewer with an optional single-document editor connection.
+/// Pass None for the initial document to wait for the first editor snapshot.
 pub fn run_with_socket(
     mut app: AppContext,
     input: InputSource,
-    initial_markdown: String,
+    initial_markdown: impl Into<Option<String>>,
     watch: bool,
     no_sandbox: bool,
     log_buffer: crate::log::LogBuffer,
@@ -162,8 +163,34 @@ pub fn run_with_socket(
     let mut stdin_buf = String::new();
     let mut stdin_eof = false;
 
-    // Initial markdown from main.rs prescan (used on first iteration only)
-    let mut cached_markdown: Option<String> = Some(initial_markdown);
+    // The active document survives every rebuild. Only ordinary file
+    // sessions re-read from disk, including on local link navigation.
+    let mut markdown = match initial_markdown.into() {
+        Some(text) => text,
+        None => {
+            let Some(connection) = editor.as_mut() else {
+                anyhow::bail!("missing viewer input");
+            };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match connection.poll(None)? {
+                    editor::Action::Replace(text) => break text,
+                    editor::Action::Quit => return Ok(()),
+                    _ => {}
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the first editor snapshot"
+                );
+                if poll_build_events(&mut session, app.config.viewer.sidebar_cols)?
+                    == BuildEvent::Quit
+                {
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let mut first_build = true;
 
     // Content-addressed tile cache for merge across rebuilds
     let mut tile_cache = TileCache::new();
@@ -176,40 +203,26 @@ pub fn run_with_socket(
 
     // Outer loop: each iteration builds a new TiledDocument (initial + resize + reload)
     'outer: loop {
-        // 5a. Read markdown (re-read on each iteration for reload support)
-        // First iteration uses cached_markdown from prescan; subsequent iterations re-read.
-        let markdown = if let Some(md) = cached_markdown.take() {
-            // First iteration: also seed stdin_buf if stdin mode
-            if let InputSource::Stdin(ref reader) = session.input {
-                stdin_buf = md.clone();
-                stdin_eof |= reader.drain_into(&mut stdin_buf).eof;
-                stdin_buf.clone()
-            } else {
-                md
+        match &session.input {
+            InputSource::File(path) if !first_build && editor.is_none() => {
+                markdown = read_with_retry(path)?;
             }
-        } else {
-            if let InputSource::Stdin(ref reader) = session.input {
-                stdin_eof |= reader.drain_into(&mut stdin_buf).eof;
-            }
-            match &session.input {
-                InputSource::File(path) => read_with_retry(path)?,
-                InputSource::Stdin(_) => {
-                    if stdin_buf.trim().is_empty() {
-                        "*(waiting for input...)*".into()
-                    } else {
-                        stdin_buf.clone()
-                    }
+            InputSource::Stdin(reader) => {
+                if first_build {
+                    stdin_buf = std::mem::take(&mut markdown);
                 }
+                stdin_eof |= reader.drain_into(&mut stdin_buf).eof;
+                markdown = if stdin_buf.trim().is_empty() {
+                    "*(waiting for input...)*".into()
+                } else {
+                    stdin_buf.clone()
+                };
             }
-        };
-        let base_dir = match &session.input {
-            InputSource::File(path) => path.parent(),
-            InputSource::Stdin(_) => None,
-        };
-        let file_path = match &session.input {
-            InputSource::File(path) => Some(path.to_path_buf()),
-            InputSource::Stdin(_) => None,
-        };
+            _ => {}
+        }
+        first_build = false;
+        let file_path = session.current_file_path();
+        let base_dir = file_path.and_then(std::path::Path::parent);
 
         // 5b. Build document (content + sidebar compiled & split)
         info!("building tiled document...");
@@ -236,9 +249,9 @@ pub fn run_with_socket(
             let sidebar_width_pt = layout.sidebar_width_pt(ppi_f);
 
             let params = app.build_params(
-                markdown.clone(),
+                markdown,
                 base_dir.map(|p| p.to_path_buf()),
-                file_path.clone(),
+                file_path.map(std::path::Path::to_path_buf),
                 width_pt,
                 sidebar_width_pt,
                 tile_height_pt,
@@ -248,6 +261,7 @@ pub fn run_with_socket(
             // The child starts building immediately; we wait for meta below.
             let (mut renderer, child) =
                 crate::renderer::build_renderer(&params, no_sandbox, &session.log_buffer)?;
+            markdown = params.markdown;
             _fork_child = Some(child);
 
             // Wait for metadata from child, polling for quit/resize events.
@@ -267,31 +281,19 @@ pub fn run_with_socket(
                     terminal::draw_loading_screen(&session.layout, &session.filename, clear)?;
                     loading_shown = true;
                 }
-                if event::poll(Duration::from_millis(16))? {
-                    match event::read()? {
-                        Event::Key(k)
-                            if k.code == KeyCode::Char('q')
-                                || k.code == KeyCode::Esc
-                                || (k.code == KeyCode::Char('c')
-                                    && k.modifiers.contains(KeyModifiers::CONTROL)) =>
-                        {
-                            break 'outer;
-                        }
-                        Event::Resize(new_cols, new_rows) => {
-                            session.update_layout_for_resize(
-                                new_cols,
-                                new_rows,
-                                app.config.viewer.sidebar_cols,
-                            )?;
-                            stale_image_ids.clear(); // resize deletes all images
-                            active_gen = 0;
-                            if editor.is_some() {
-                                cached_markdown = Some(markdown);
-                            }
-                            continue 'outer;
-                        }
-                        _ => {}
+                if let Some(connection) = &mut editor
+                    && connection.collect()?
+                {
+                    break 'outer;
+                }
+                match poll_build_events(&mut session, app.config.viewer.sidebar_cols)? {
+                    BuildEvent::Quit => break 'outer,
+                    BuildEvent::Resize => {
+                        stale_image_ids.clear();
+                        active_gen = 0;
+                        continue 'outer;
                     }
+                    BuildEvent::Continue => {}
                 }
             }
         };
@@ -318,7 +320,7 @@ pub fn run_with_socket(
             .map(|_| editor::LineMap::new(&markdown, &meta.visual_lines));
         let initial_y = editor
             .as_ref()
-            .and_then(|e| e.line)
+            .and_then(editor::Editor::line)
             .zip(line_map.as_ref())
             .map_or_else(
                 || session.scroll_carry.min(meta.max_scroll(vp_h)),
@@ -393,29 +395,27 @@ pub fn run_with_socket(
 
             loop {
                 if let (Some(editor), Some(map)) = (&mut editor, &line_map) {
-                    let batch = editor.poll()?;
-                    if batch.quit {
-                        return Ok((ExitReason::Quit, vp.scroll.y_offset));
-                    }
-                    if let Some(text) = batch.text
-                        && text != markdown
-                    {
-                        cached_markdown = Some(text);
-                        stale_image_ids = vp.display.all_image_ids();
-                        return Ok((ExitReason::Reload, vp.scroll.y_offset));
-                    }
-                    if let Some(line) = batch.line {
-                        let y = map.target(line, vp_h, meta.max_scroll(vp_h));
-                        debug!("editor line {line} -> y={y}");
-                        if y != vp.scroll.y_offset || vp.scroll.is_animating() {
-                            vp.scroll = ScrollState::new(
-                                y,
-                                img_h,
-                                vp_w,
-                                vp_h,
-                                app.config.viewer.scroll_animation,
-                            );
-                            vp.dirty = true;
+                    match editor.poll(Some(&markdown))? {
+                        editor::Action::Quit => return Ok((ExitReason::Quit, vp.scroll.y_offset)),
+                        editor::Action::Replace(text) => {
+                            markdown = text;
+                            stale_image_ids = vp.display.all_image_ids();
+                            return Ok((ExitReason::Reload, vp.scroll.y_offset));
+                        }
+                        editor::Action::Idle => {}
+                        editor::Action::Cursor(line) => {
+                            let y = map.target(line, vp_h, meta.max_scroll(vp_h));
+                            debug!("editor line {line} -> y={y}");
+                            if y != vp.scroll.y_offset || vp.scroll.is_animating() {
+                                vp.scroll = ScrollState::new(
+                                    y,
+                                    img_h,
+                                    vp_w,
+                                    vp_h,
+                                    app.config.viewer.scroll_animation,
+                                );
+                                vp.dirty = true;
+                            }
                         }
                     }
                 }
@@ -800,7 +800,6 @@ pub fn run_with_socket(
                 session.pending_flash = Some("Editor preview is pinned to one buffer".into());
                 exit = ExitReason::Reload;
             }
-            cached_markdown.get_or_insert(markdown);
         }
 
         // Apply scale change before tile cache decision, so the next build uses it.
@@ -842,6 +841,36 @@ pub fn run_with_socket(
 
     guard.cleanup();
     Ok(())
+}
+
+#[derive(PartialEq)]
+enum BuildEvent {
+    Continue,
+    Resize,
+    Quit,
+}
+
+/// Keep keyboard and resize handling consistent while waiting for either
+/// the first editor snapshot or the renderer's document metadata.
+fn poll_build_events(session: &mut Session, sidebar_cols: u16) -> anyhow::Result<BuildEvent> {
+    if !event::poll(Duration::from_millis(16))? {
+        return Ok(BuildEvent::Continue);
+    }
+    match event::read()? {
+        Event::Key(k)
+            if k.code == KeyCode::Char('q')
+                || k.code == KeyCode::Esc
+                || (k.code == KeyCode::Char('c')
+                    && k.modifiers.contains(KeyModifiers::CONTROL)) =>
+        {
+            Ok(BuildEvent::Quit)
+        }
+        Event::Resize(cols, rows) => {
+            session.update_layout_for_resize(cols, rows, sidebar_cols)?;
+            Ok(BuildEvent::Resize)
+        }
+        _ => Ok(BuildEvent::Continue),
+    }
 }
 
 /// Interval between retries when a file is temporarily missing (atomic save).

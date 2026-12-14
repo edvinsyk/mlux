@@ -206,9 +206,10 @@ fn prepare_remote_images(
     } else {
         SandboxConfig::deny_all()
     };
-    let prescan_result = fork_compute(prescan_sandbox, log_buffer, {
-        let md = params.markdown.clone();
-        move || crate::compile::prescan(&md)
+    // The forked child inherits this borrow via copy-on-write. No worker
+    // thread or deferred callback outlives the borrowed build parameters.
+    let prescan_result = fork_compute(prescan_sandbox, log_buffer, || {
+        crate::compile::prescan(&params.markdown)
     })?;
     let paths = &prescan_result.image_paths;
 
@@ -262,8 +263,6 @@ pub fn build_renderer(
     let (prescan, remote_images) = prepare_remote_images(params, no_sandbox, log_buffer)?;
     let sandbox = build_sandbox(params, no_sandbox);
 
-    let params = params.clone();
-
     let log_buf = log_buffer.clone();
     let (tx, rx, child) =
         fork_sandboxed::<Request, ChildMessage, _>(sandbox, move |mut req_rx, mut resp_tx| {
@@ -284,7 +283,7 @@ pub fn build_renderer(
             images.extend(remote_images);
 
             // Font cache inherited from parent via fork COW (static lifetime)
-            let doc = match compile_and_tile(&params, &prescan, images) {
+            let doc = match compile_and_tile(params, &prescan, images) {
                 Ok(doc) => doc,
                 Err(e) => {
                     log::error!("child: build failed: {e:#}");
@@ -377,8 +376,6 @@ pub fn build_dump(
     let (prescan, remote_images) = prepare_remote_images(params, no_sandbox, log_buffer)?;
     let sandbox = build_sandbox(params, no_sandbox);
 
-    let params = params.clone();
-
     // Fork 2 for dump: no IPC responses to piggyback logs on. Child writes to
     // stderr and exits immediately, so Fork 2 logs are not forwarded. Fork 1
     // logs (via prepare_remote_images) are still forwarded.
@@ -396,7 +393,7 @@ pub fn build_dump(
         images.extend(remote_images);
 
         // Font cache inherited from parent via fork COW (static lifetime)
-        if let Err(e) = compile_and_dump(&params, &prescan, images) {
+        if let Err(e) = compile_and_dump(params, &prescan, images) {
             eprintln!("{e:#}");
             unsafe { nix::libc::_exit(1) }
         }
