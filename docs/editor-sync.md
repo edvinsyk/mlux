@@ -1,0 +1,106 @@
+# Editor synchronization
+
+## Install the fork
+
+Use Rust 1.91 or later, Neovim 0.10 or later, and a terminal that supports
+mlux's Kitty graphics and reports pixel dimensions. Run the following in a
+directory where you keep source checkouts.
+
+```sh
+git clone --branch editor-sync https://github.com/edvinsyk/mlux.git
+cd mlux
+cargo install --locked --path .
+mkdir -p ~/.config/nvim/plugin
+cp editors/nvim/plugin/mlux.lua ~/.config/nvim/plugin/
+mlux --help
+```
+
+Look for `--socket`. Put Cargo's bin directory on PATH in both the editor
+and the preview environment. If you use NVIM_APPNAME, copy the Lua file to
+the plugin directory under `:echo stdpath('config')` instead. Alternatively,
+add the absolute path of `editors/nvim` to your runtimepath in init.lua.
+
+## Neovim inside Rex
+
+Restart Neovim, open a Markdown buffer, and run **:MluxRex**. The plugin
+uses REX_BLOCK and runs `rex split -b <block> --split=right` in the same
+tab. Set REX_BIN to the Rex CLI path if it isn't on PATH. The viewer must
+run on the same host as Neovim, with access to the same filesystem.
+No session is created or renamed.
+
+Move down a long document, type a heading without saving, then resize the
+pane. The heading should remain visible. **:MluxStop** detaches the current
+buffer and asks a plugin-launched viewer to quit. Press **q** in the viewer
+to exit directly. Each preview follows one buffer. Stop and restart it
+after renaming the file. Unnamed buffers use the working directory for
+relative images. Markdown is passed to mlux as written, including in .qmd
+files. This does not execute code chunks or invoke Quarto.
+
+## Manual launch and other editors
+
+In an adjacent terminal, make a private directory and start the viewer.
+For fish, use `set dir (mktemp -d /tmp/mlux.XXXXXX)` for the first line.
+
+```sh
+dir=$(mktemp -d /tmp/mlux.XXXXXX)
+echo "$dir/viewer.sock"
+mlux --socket "$dir/viewer.sock" ./draft.md
+rmdir "$dir"
+```
+
+In Neovim, run `:MluxAttach /tmp/mlux.XXXXXX/viewer.sock` with the printed
+path. This sends the whole current buffer immediately. Only attach to a
+trusted viewer since it receives unsaved text. Stopping a manual attachment
+leaves the viewer open with the last snapshot.
+
+The viewer accepts one active Unix stream connection at a time. Send UTF-8
+JSON objects, one per LF-terminated line, with no handshake or replies.
+Use positive, one-based source lines. For example, from Python:
+
+```python
+import json
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.connect(sys.argv[1])
+    def send(**message):
+        client.sendall((json.dumps(message, ensure_ascii=False) + "\n").encode())
+    send(op="update", text="# Draft\n\nUnsaved text\n", line=1)
+    send(op="cursor", line=3)
+    # send(op="quit")  # close the viewer
+```
+
+- `update` replaces the entire in-memory document and moves to the specified
+  line. Empty text is valid. The file path supplies the initial content
+  and resource directory. A missing file starts empty. No saves are needed.
+- `cursor` changes the viewport without calling Typst. The viewer indexes
+  the existing Markdown offsets on rendered lines, falling back to block
+  starts. Wrapped lines use their first baseline. Unmapped lines follow
+  the preceding mapped line or the top. Targets sit about a third of the
+  way down the pane, clamped to document bounds.
+- `quit` closes the viewer. Disconnecting alone preserves the last snapshot
+  and allows another editor to attach. After reconnecting, send a full update.
+- Each frame is limited to 8 MiB including the newline. Oversized frames
+  disconnect the sender. Malformed messages are ignored. Incomplete frames
+  are discarded on disconnect. Keep socket paths short and use a fresh,
+  owned directory with mode 0700. Existing paths are never overwritten.
+- Socket mode is exclusive with stdin, file watching and PNG export.
+  Local document navigation is pinned to the original path. Reload and
+  resize retain the current buffer. Start a regular viewer for disk watching.
+
+Neovim coalesces cursor movements over 20 ms and waits 140 ms after edits
+before sending a snapshot. The viewer batches messages, skips unchanged
+snapshots and uses the ordinary double-buffered reload and tile cache.
+Edits still require a Typst build. During a build, messages wait until
+the viewer returns to its event loop.
+
+## Verification
+
+Run `cargo test --locked` for the Rust suite. Run `cargo build --locked`
+then `python3 tests/editor_sync.py` from the repository root with Neovim
+on PATH. The smoke test substitutes a Rex command that checks arguments
+and opens a pseudo-terminal. It exercises the real socket, Neovim, Typst
+and graphics command output. It requires local Unix socket permissions.
+For visual verification, use the Rex steps above and compare a saved
+document with the same file opened directly in mlux.

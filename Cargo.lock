@@ -1884,6 +1884,7 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "serde",
+ "serde_json",
  "tempfile",
  "typst",
  "typst-kit",

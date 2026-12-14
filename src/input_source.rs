@@ -132,8 +132,9 @@ impl InputSource {
     /// Used by render mode for one-shot reads.
     pub fn read_all(&mut self) -> anyhow::Result<String> {
         match self {
-            InputSource::File(path) => std::fs::read_to_string(path.as_path())
-                .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display())),
+            InputSource::File(path) => std::fs::read_to_string(path.as_path()).map_err(|e| {
+                anyhow::Error::new(e).context(format!("failed to read {}", path.display()))
+            }),
             InputSource::Stdin(reader) => Ok(reader.read_all()),
         }
     }
@@ -355,7 +356,11 @@ mod tests {
     #[test]
     fn read_all_file_not_found() {
         let mut src = InputSource::File(PathBuf::from("/nonexistent/path/file.md"));
-        assert!(src.read_all().is_err());
+        let err = src.read_all().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

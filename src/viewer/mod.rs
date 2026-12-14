@@ -18,6 +18,7 @@
 //!   Since the viewer never reads Kitty responses, this is always safe.
 
 mod display_state;
+mod editor;
 mod effect;
 mod input_history;
 mod keymap;
@@ -80,13 +81,39 @@ const FAST_THRESHOLD: Duration = Duration::from_millis(100);
 /// `watch` enables automatic reload on file change.
 /// `no_sandbox` disables Landlock sandbox (fork is always used).
 pub fn run(
-    mut app: AppContext,
+    app: AppContext,
     input: InputSource,
     initial_markdown: String,
     watch: bool,
     no_sandbox: bool,
     log_buffer: crate::log::LogBuffer,
 ) -> anyhow::Result<()> {
+    run_with_socket(
+        app,
+        input,
+        initial_markdown,
+        watch,
+        no_sandbox,
+        log_buffer,
+        None,
+    )
+}
+
+/// Run the viewer with an optional single-document editor connection.
+pub fn run_with_socket(
+    mut app: AppContext,
+    input: InputSource,
+    initial_markdown: String,
+    watch: bool,
+    no_sandbox: bool,
+    log_buffer: crate::log::LogBuffer,
+    socket: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        socket.is_none() || (!watch && matches!(input, InputSource::File(_))),
+        "editor mode requires a file without --watch"
+    );
+    let mut editor = socket.map(editor::Editor::bind).transpose()?;
     terminal::check_tty()?;
 
     let winsize = crossterm_terminal::window_size()
@@ -258,6 +285,9 @@ pub fn run(
                             )?;
                             stale_image_ids.clear(); // resize deletes all images
                             active_gen = 0;
+                            if editor.is_some() {
+                                cached_markdown = Some(markdown);
+                            }
                             continue 'outer;
                         }
                         _ => {}
@@ -283,10 +313,21 @@ pub fn run(
         let (vp_w, vp_h) = layout::vp_dims(&session.layout, img_w, img_h);
 
         // 6. Inner event loop
+        let line_map = editor
+            .as_ref()
+            .map(|_| editor::LineMap::new(&markdown, &meta.visual_lines));
+        let initial_y = editor
+            .as_ref()
+            .and_then(|e| e.line)
+            .zip(line_map.as_ref())
+            .map_or_else(
+                || session.scroll_carry.min(meta.max_scroll(vp_h)),
+                |(line, map)| map.target(line, vp_h, meta.max_scroll(vp_h)),
+            );
         let mut vp = Viewport {
             mode: ViewerMode::Normal,
             scroll: ScrollState::new(
-                session.scroll_carry.min(meta.max_scroll(vp_h)),
+                initial_y,
                 img_h,
                 vp_w,
                 vp_h,
@@ -351,6 +392,33 @@ pub fn run(
             let mut last_tick = Instant::now();
 
             loop {
+                if let (Some(editor), Some(map)) = (&mut editor, &line_map) {
+                    let batch = editor.poll()?;
+                    if batch.quit {
+                        return Ok((ExitReason::Quit, vp.scroll.y_offset));
+                    }
+                    if let Some(text) = batch.text
+                        && text != markdown
+                    {
+                        cached_markdown = Some(text);
+                        stale_image_ids = vp.display.all_image_ids();
+                        return Ok((ExitReason::Reload, vp.scroll.y_offset));
+                    }
+                    if let Some(line) = batch.line {
+                        let y = map.target(line, vp_h, meta.max_scroll(vp_h));
+                        debug!("editor line {line} -> y={y}");
+                        if y != vp.scroll.y_offset || vp.scroll.is_animating() {
+                            vp.scroll = ScrollState::new(
+                                y,
+                                img_h,
+                                vp_w,
+                                vp_h,
+                                app.config.viewer.scroll_animation,
+                            );
+                            vp.dirty = true;
+                        }
+                    }
+                }
                 // Advance scroll animation toward the history-derived target
                 // once per iteration.  Frame-rate independent: dt is the actual
                 // elapsed wall-clock time, clamped to keep tick deltas in a
@@ -369,6 +437,8 @@ pub fn run(
                         .viewer
                         .frame_budget
                         .saturating_sub(last_render.elapsed())
+                } else if editor.is_some() {
+                    Duration::from_millis(16)
                 } else if has_live_source {
                     app.config.viewer.watch_interval
                 } else {
@@ -721,7 +791,17 @@ pub fn run(
             }
         })();
         renderer.shutdown();
-        let (exit, scroll_y) = exit?;
+        let (mut exit, scroll_y) = exit?;
+
+        if editor.is_some() {
+            // Pin this session to its editor buffer across resize, zoom and reload.
+            // Never apply snapshots to a local link's destination.
+            if matches!(exit, ExitReason::Navigate { .. } | ExitReason::GoBack) {
+                session.pending_flash = Some("Editor preview is pinned to one buffer".into());
+                exit = ExitReason::Reload;
+            }
+            cached_markdown.get_or_insert(markdown);
+        }
 
         // Apply scale change before tile cache decision, so the next build uses it.
         // Scale change invalidates all tile hashes (theme pt × scale changes Frame

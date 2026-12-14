@@ -56,6 +56,10 @@ struct Cli {
     #[arg(short = 'w', long, global = true)]
     watch: bool,
 
+    /// Follow an editor over a Unix socket in a private directory (viewer only)
+    #[arg(long, conflicts_with = "watch")]
+    socket: Option<PathBuf>,
+
     /// Disable Landlock filesystem sandbox (Linux only; fork is always used)
     #[arg(long, global = true)]
     no_sandbox: bool,
@@ -240,10 +244,32 @@ fn main() {
         .command
         .as_ref()
         .map(|Command::Render { input, .. }| input.clone());
-    let mut input_source = build_input_source(cli.input.or(render_input_path));
+    let mut input_source = if cli.socket.is_some() {
+        let Some(path) = cli
+            .input
+            .filter(|p| p.as_os_str() != "-" && cli.command.is_none())
+        else {
+            eprintln!("--socket requires a file path in viewer mode");
+            std::process::exit(2);
+        };
+        // A named editor buffer may not have been written yet.
+        InputSource::File(std::path::absolute(path).unwrap_or_else(|e| {
+            eprintln!("Error resolving editor path: {e}");
+            std::process::exit(1);
+        }))
+    } else {
+        build_input_source(cli.input.or(render_input_path))
+    };
 
     let markdown = match input_source.read_all() {
         Ok(md) => md,
+        Err(e)
+            if cli.socket.is_some()
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            String::new()
+        }
         Err(e) => {
             eprintln!("Error: {e:#}");
             std::process::exit(1);
@@ -285,13 +311,14 @@ fn main() {
             cli.no_sandbox,
             &log_buffer,
         ),
-        None => mlux::viewer::run(
+        None => mlux::viewer::run_with_socket(
             app,
             input_source,
             markdown,
             cli.watch,
             cli.no_sandbox,
             log_buffer,
+            cli.socket.as_deref(),
         ),
     };
 
