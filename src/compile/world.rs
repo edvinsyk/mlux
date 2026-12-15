@@ -150,15 +150,8 @@ impl MluxWorld {
         image_files: super::image::LoadedImages,
     ) -> Self {
         let start = Instant::now();
-        // Inline scale + theme + mitex compat shims + width override + content.
-        // `#let scale` must precede theme_text because themes reference the variable.
-        let mitex_compat = include_str!("../../themes/mitex-compat.typ");
-        let prefix = format!(
-            "#let scale = {scale}\n{theme_text}\n{mitex_compat}\n#set page(width: {width}pt)\n"
-        );
-        let content_offset = prefix.len();
-        let main_text = format!("{prefix}{content_text}\n");
-
+        let (main_text, content_offset) =
+            Self::content_source(theme_text, content_text, width, scale);
         let mut world = Self::from_source(&main_text, fonts);
         world.data_files = data_files;
         world.content_offset = content_offset;
@@ -168,6 +161,48 @@ impl MluxWorld {
             start.elapsed().as_secs_f64() * 1000.0
         );
         world
+    }
+
+    fn content_source(
+        theme_text: &str,
+        content_text: &str,
+        width: f64,
+        scale: f64,
+    ) -> (String, usize) {
+        // Inline scale + theme + mitex compat shims + width override + content.
+        // `#let scale` must precede theme_text because themes reference the variable.
+        let mitex_compat = include_str!("../../themes/mitex-compat.typ");
+        let prefix = format!(
+            "#let scale = {scale}\n{theme_text}\n{mitex_compat}\n#set page(width: {width}pt)\n"
+        );
+        let content_offset = prefix.len();
+        let main_text = format!("{prefix}{content_text}\n");
+
+        (main_text, content_offset)
+    }
+
+    /// Keep the font book, library and syntax tree across revisions. Typst
+    /// computes the smallest changed byte range and reparses around it.
+    pub(crate) fn update(
+        &mut self,
+        theme_text: &str,
+        data_files: crate::theme::DataFiles,
+        content_text: &str,
+        width: f64,
+        scale: f64,
+        image_files: super::image::LoadedImages,
+    ) {
+        let (text, offset) = Self::content_source(theme_text, content_text, width, scale);
+        self.content_offset = offset;
+        self.data_files = data_files;
+        self.image_files = image_files;
+        self.replace_source(&text);
+    }
+
+    pub(crate) fn replace_source(&mut self, text: &str) {
+        if self.main_source.text() != text {
+            self.main_source.replace(text);
+        }
     }
 
     /// Create a MluxWorld from raw Typst source (no theme injection or width override).

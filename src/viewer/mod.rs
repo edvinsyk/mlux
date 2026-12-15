@@ -201,6 +201,10 @@ pub fn run_with_socket(
     let mut active_gen: usize = 0;
     let mut stale_image_ids: Vec<u32> = Vec::new();
 
+    // Only source edits with unchanged build settings retain the
+    // renderer. Geometry, zoom, navigation and explicit reload start fresh.
+    let mut retained: Option<(crate::renderer::TileRenderer, crate::renderer::ChildProcess)> = None;
+
     // Outer loop: each iteration builds a new TiledDocument (initial + resize + reload)
     'outer: loop {
         match &session.input {
@@ -230,39 +234,43 @@ pub fn run_with_socket(
         let ppi = app.config.ppi;
         let tile_height = app.config.viewer.tile_height;
 
-        // ChildProcess handle kept alive for the duration of the inner loop.
-        // Dropped on reload/resize/quit → sends SIGKILL to child.
-        let mut _fork_child: Option<crate::renderer::ChildProcess> = None;
+        let incremental = retained.is_some();
+        let (meta, renderer, child) = {
+            let (mut renderer, child) = if let Some((mut renderer, child)) = retained.take() {
+                if let Err(e) = renderer.rebuild(&markdown) {
+                    warn!("incremental request failed, retrying fresh: {e:#}");
+                    continue 'outer;
+                }
+                (renderer, child)
+            } else {
+                let layout = &layout_copy;
+                let ppi_f = ppi as f64;
+                let width_pt = layout.viewport_width_pt(ppi_f);
+                let vp_height_pt = layout.viewport_height_pt(ppi_f);
+                let unaligned_pt = tile_height.max(vp_height_pt);
+                let tile_height_pt = layout.align_tile_height_pt(unaligned_pt, ppi_f);
+                debug!(
+                    "tile height alignment: {unaligned_pt}pt -> {tile_height_pt}pt (cell_h={})",
+                    layout.cell_h
+                );
+                let sidebar_width_pt = layout.sidebar_width_pt(ppi_f);
 
-        // Build: fork a child process, compile/render there, communicate via IPC.
-        let (meta, renderer) = {
-            let layout = &layout_copy;
-            let ppi_f = ppi as f64;
-            let width_pt = layout.viewport_width_pt(ppi_f);
-            let vp_height_pt = layout.viewport_height_pt(ppi_f);
-            let unaligned_pt = tile_height.max(vp_height_pt);
-            let tile_height_pt = layout.align_tile_height_pt(unaligned_pt, ppi_f);
-            debug!(
-                "tile height alignment: {unaligned_pt}pt -> {tile_height_pt}pt (cell_h={})",
-                layout.cell_h
-            );
-            let sidebar_width_pt = layout.sidebar_width_pt(ppi_f);
-
-            let params = app.build_params(
-                markdown,
-                base_dir.map(|p| p.to_path_buf()),
-                file_path.map(std::path::Path::to_path_buf),
-                width_pt,
-                sidebar_width_pt,
-                tile_height_pt,
-                true,
-            );
-            // Fork 1 (image extraction) + Fork 2 (renderer) before any threads.
-            // The child starts building immediately; we wait for meta below.
-            let (mut renderer, child) =
-                crate::renderer::build_renderer(&params, no_sandbox, &session.log_buffer)?;
-            markdown = params.markdown;
-            _fork_child = Some(child);
+                let params = app.build_params(
+                    markdown,
+                    base_dir.map(|p| p.to_path_buf()),
+                    file_path.map(std::path::Path::to_path_buf),
+                    width_pt,
+                    sidebar_width_pt,
+                    tile_height_pt,
+                    true,
+                );
+                // Fork 1 (image extraction) + Fork 2 (renderer) before any threads.
+                // The child starts building immediately; we wait for meta below.
+                let pair =
+                    crate::renderer::build_renderer(&params, no_sandbox, &session.log_buffer)?;
+                markdown = params.markdown;
+                pair
+            };
 
             // Wait for metadata from child, polling for quit/resize events.
             // Phase 1: poll without loading screen (fast builds complete here).
@@ -271,9 +279,19 @@ pub fn run_with_socket(
             let mut loading_shown = false;
             loop {
                 if renderer.has_pending_data() {
-                    let meta = renderer.wait_for_meta()?;
+                    let meta = match renderer.wait_for_meta() {
+                        Ok(meta) => meta,
+                        Err(e) if incremental => {
+                            warn!("incremental build failed, retrying fresh: {e:#}");
+                            continue 'outer;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if incremental {
+                        info!("incremental Typst rebuild complete");
+                    }
                     info!("fork build complete: {} tiles", meta.tile_count);
-                    break (meta, renderer);
+                    break (meta, renderer, child);
                 }
                 if !loading_shown && Instant::now() >= fast_deadline {
                     // Don't clear screen if old-gen images are still displayed
@@ -351,6 +369,7 @@ pub fn run_with_socket(
         let mut in_flight: HashSet<usize> = HashSet::new();
         let scroll_strategy = ScrollStrategy::from_mode(app.config.viewer.scroll_mode);
         let mut renderer = renderer;
+        let mut source_changed = false;
 
         let exit: anyhow::Result<(ExitReason, u32)> = (|| -> anyhow::Result<(ExitReason, u32)> {
             // Vim-style number prefix accumulator
@@ -399,6 +418,7 @@ pub fn run_with_socket(
                         editor::Action::Quit => return Ok((ExitReason::Quit, vp.scroll.y_offset)),
                         editor::Action::Replace(text) => {
                             markdown = text;
+                            source_changed = true;
                             stale_image_ids = vp.display.all_image_ids();
                             return Ok((ExitReason::Reload, vp.scroll.y_offset));
                         }
@@ -784,14 +804,20 @@ pub fn run_with_socket(
                     }
                 };
                 if content_changed {
+                    source_changed = session.watcher.is_some();
                     info!("file change detected, reloading");
                     stale_image_ids = vp.display.all_image_ids();
                     return Ok((ExitReason::Reload, vp.scroll.y_offset));
                 }
             }
         })();
-        renderer.shutdown();
         let (mut exit, scroll_y) = exit?;
+        if source_changed && !app.cli_overrides.allow_remote_images {
+            retained = Some((renderer, child));
+        } else {
+            renderer.shutdown();
+            drop(child);
+        }
 
         if editor.is_some() {
             // Pin this session to its editor buffer across resize, zoom and reload.

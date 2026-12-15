@@ -30,6 +30,14 @@ pub struct BuildParams {
     pub fast_png: bool,
 }
 
+/// Private to one renderer child. Never share sources between documents or
+/// between the independent content and line-number compilations.
+#[derive(Default)]
+pub(crate) struct CompilationCache {
+    content: Option<MluxWorld>,
+    sidebar: Option<MluxWorld>,
+}
+
 /// Result of the shared compilation pipeline (steps 1-4).
 struct CompiledContent {
     theme_name: String,
@@ -46,6 +54,7 @@ fn compile_content(
     params: &BuildParams,
     prescan: &Prescan,
     mut image_files: LoadedImages,
+    previous: Option<MluxWorld>,
 ) -> Result<CompiledContent> {
     // 0. Theme resolution (from prescan CJK detection)
     info!(
@@ -78,15 +87,27 @@ fn compile_content(
     let (content_text, content_index) = markdown_to_typst(&params.markdown, Some(&loaded_set));
 
     // 3. Compile content document
-    let world = MluxWorld::new(
-        theme_text,
-        data_files,
-        &content_text,
-        params.width_pt,
-        params.scale,
-        params.fonts,
-        image_files,
-    );
+    let world = if let Some(mut world) = previous {
+        world.update(
+            theme_text,
+            data_files,
+            &content_text,
+            params.width_pt,
+            params.scale,
+            image_files,
+        );
+        world
+    } else {
+        MluxWorld::new(
+            theme_text,
+            data_files,
+            &content_text,
+            params.width_pt,
+            params.scale,
+            params.fonts,
+            image_files,
+        )
+    };
     let document = compile_document(&world)?;
 
     Ok(CompiledContent {
@@ -103,7 +124,7 @@ pub(crate) fn compile_and_dump(
     prescan: &Prescan,
     image_files: LoadedImages,
 ) -> Result<()> {
-    let compiled = compile_content(params, prescan, image_files)?;
+    let compiled = compile_content(params, prescan, image_files, None)?;
 
     // Print generated main.typ to stderr
     let source_text = compiled.world.main_source().text();
@@ -134,7 +155,7 @@ pub fn build_tiled_document(params: &BuildParams) -> Result<TiledDocument> {
     for err in &errors {
         log::warn!("{err}");
     }
-    compile_and_tile(params, &ps, images)
+    compile_and_tile(params, &ps, images, &mut CompilationCache::default())
 }
 
 /// Compile from pre-loaded images and build a TiledDocument.
@@ -148,6 +169,7 @@ pub(crate) fn compile_and_tile(
     params: &BuildParams,
     prescan: &Prescan,
     image_files: LoadedImages,
+    cache: &mut CompilationCache,
 ) -> Result<TiledDocument> {
     let start = Instant::now();
 
@@ -156,7 +178,7 @@ pub(crate) fn compile_and_tile(
         world: content_world,
         document,
         content_index,
-    } = compile_content(params, prescan, image_files)?;
+    } = compile_content(params, prescan, image_files, cache.content.take())?;
 
     // 4. Extract visual lines with source mapping
     let bound_index = BoundIndex::new(
@@ -196,8 +218,11 @@ pub(crate) fn compile_and_tile(
         &deletion_gaps,
         params.scale,
     );
-    let sidebar_world = MluxWorld::new_raw(&sidebar_source, params.fonts);
-    let sidebar_doc = compile_document(&sidebar_world)?;
+    let sidebar_world = cache
+        .sidebar
+        .get_or_insert_with(|| MluxWorld::new_raw(&sidebar_source, params.fonts));
+    sidebar_world.replace_source(&sidebar_source);
+    let sidebar_doc = compile_document(sidebar_world)?;
 
     // 7. Build TiledDocument with both content + sidebar
     let tiled_doc = TiledDocument::new(
@@ -217,6 +242,7 @@ pub(crate) fn compile_and_tile(
         "build_tiled_document completed in {:.1}ms",
         start.elapsed().as_secs_f64() * 1000.0
     );
+    cache.content = Some(content_world);
     Ok(tiled_doc)
 }
 

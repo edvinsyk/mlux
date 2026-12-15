@@ -1869,6 +1869,7 @@ dependencies = [
  "bincode 2.0.1",
  "blake3",
  "clap",
+ "comemo",
  "crossterm",
  "env_filter",
  "git2",

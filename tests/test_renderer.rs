@@ -107,12 +107,9 @@ fn test_fork_render_metadata_methods() {
     }
 }
 
-fn make_failing_params(font_cache: &'static FontCache) -> BuildParams {
-    // Trigger a build error via unknown theme to test child→parent error propagation.
-    // The specific error type (theme resolution vs. Typst compilation) doesn't matter —
-    // both follow the same Response::Error → IPC path.
+fn test_params(font_cache: &'static FontCache) -> BuildParams {
     BuildParams {
-        theme_spec: "nonexistent-theme-for-test".into(),
+        theme_spec: "auto".into(),
         detected_light: false,
         markdown: "# Hello\n".into(),
         base_dir: None,
@@ -130,7 +127,10 @@ fn make_failing_params(font_cache: &'static FontCache) -> BuildParams {
 
 fn test_fork_renderer_build_error_propagated() {
     let font_cache: &'static FontCache = Box::leak(Box::new(FontCache::new()));
-    let params = make_failing_params(font_cache);
+    let params = BuildParams {
+        theme_spec: "nonexistent-theme-for-test".into(),
+        ..test_params(font_cache)
+    };
 
     // Throwaway log buffer -- forwarded logs not inspected here
     let log_buf = LogBuffer::new(1024);
@@ -149,7 +149,10 @@ fn test_fork_renderer_build_error_propagated() {
 
 fn test_fork_dump_build_error_exit_code() {
     let font_cache: &'static FontCache = Box::leak(Box::new(FontCache::new()));
-    let params = make_failing_params(font_cache);
+    let params = BuildParams {
+        theme_spec: "nonexistent-theme-for-test".into(),
+        ..test_params(font_cache)
+    };
 
     // Throwaway log buffer -- forwarded logs not inspected here
     let log_buf = LogBuffer::new(1024);
@@ -198,11 +201,131 @@ fn test_fork_renderer_logs_forwarded(log_buf: &LogBuffer) {
     );
 }
 
+fn editor_params() -> BuildParams {
+    BuildParams {
+        markdown: "# Draft\n\nInitial paragraph.\n".into(),
+        ppi: 96.,
+        fast_png: true,
+        tile_height_pt: 160.,
+        ..test_params(Box::leak(Box::new(FontCache::new())))
+    }
+}
+
+fn test_incremental_rebuild(log: &LogBuffer) {
+    use mlux::frame::HighlightSpec;
+    let mut params = editor_params();
+    let dir = tempfile::tempdir().unwrap();
+    params.base_dir = Some(dir.path().into());
+    let path = dir.path().join("figure.svg");
+    let (_, mut live, _child) = build_renderer_blocking(&params, false, log).unwrap();
+    let spec = HighlightSpec {
+        target_ranges: vec![0..100_000],
+        active_ranges: vec![],
+    };
+    for text in [
+        "# Draft\n\nUpdated paragraph.\n",
+        "# Ångström\n\nUpdated **paragraph**.\n\n- One\n- Two\n\n$x^2$\n",
+        "# 日本語\n\nUpdated **paragraph**.\n\n- One\n- Two\n\n$x^2$\n",
+        "",
+        "# Draft\n\nInitial paragraph.\n",
+    ] {
+        // Simulate prefetch left in the pipe by the previous viewport.
+        live.send_render_tile(0).unwrap();
+        live.send_find_rects(0, &spec).unwrap();
+        live.rebuild(text).unwrap();
+        let warm = live.wait_for_meta().unwrap();
+        params.markdown = text.into();
+        let (cold, mut fresh, _fresh_child) = build_renderer_blocking(&params, false, log).unwrap();
+        let encode = |meta: &mlux::frame::DocumentMeta| {
+            bincode::serde::encode_to_vec(meta, bincode::config::standard()).unwrap()
+        };
+        assert!(
+            encode(&warm) == encode(&cold),
+            "metadata differs for {text:?}"
+        );
+        for i in 0..cold.tile_count {
+            let a = live.render_tile_pair(i).unwrap();
+            let b = fresh.render_tile_pair(i).unwrap();
+            assert!(
+                a.content == b.content && a.sidebar == b.sidebar,
+                "tile {i} differs for {text:?}"
+            );
+            let a = live.find_highlight_rects(i, &spec).unwrap();
+            let b = fresh.find_highlight_rects(i, &spec).unwrap();
+            assert_eq!(
+                serde_json::to_value(a).unwrap(),
+                serde_json::to_value(b).unwrap()
+            );
+        }
+    }
+    // Identical Typst source, different bytes at the same virtual path.
+    params.markdown = "![figure](figure.svg)".into();
+    let mut previous = None;
+    for color in ["red", "blue"] {
+        std::fs::write(&path, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="{color}"/></svg>"#)).unwrap();
+        live.rebuild(&params.markdown).unwrap();
+        let warm = live.wait_for_meta().unwrap();
+        let (cold, _fresh, _child) = build_renderer_blocking(&params, false, log).unwrap();
+        assert_eq!(cold.tile_hashes, warm.tile_hashes);
+        assert_ne!(previous.as_ref(), Some(&warm.tile_hashes));
+        previous = Some(warm.tile_hashes);
+    }
+    live.shutdown();
+}
+
+// Opt in with MLUX_BENCH_REBUILD=1 cargo test --test test_renderer.
+// Measure the parent-visible cost including prescan, IPC and tile hashes.
+// Compare the exact same revisions, excluding rasterization and font discovery.
+fn benchmark_rebuild(log: &LogBuffer) {
+    use std::time::Instant;
+    let mut params = editor_params();
+    let doc: String = (0..100).map(|i| format!(
+        "## Section {i}\n\nThis paragraph describes **working conditions** in occupation {i}. Workers report different levels of autonomy, physical demands and time pressure.\n\n"
+    )).collect();
+    params.markdown = doc.clone();
+    let (_, mut live, _child) = build_renderer_blocking(&params, false, log).unwrap();
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    for i in 0..9 {
+        params.markdown = doc.replace("occupation 50.", &format!("occupation 5{i}."));
+        let start = Instant::now();
+        live.rebuild(&params.markdown).unwrap();
+        let updated = live.wait_for_meta().unwrap();
+        let elapsed = start.elapsed();
+        let start = Instant::now();
+        let (fresh, _renderer, _fresh_child) =
+            build_renderer_blocking(&params, false, log).unwrap();
+        let full = start.elapsed();
+        assert_eq!(fresh.tile_hashes, updated.tile_hashes);
+        if i > 0 {
+            warm.push(elapsed);
+            cold.push(full);
+        }
+    }
+    cold.sort();
+    warm.sort();
+    let median = |times: &[std::time::Duration]| (times[3] + times[4]).as_secs_f64() * 500.;
+    eprintln!(
+        "{} bytes, 8 edits: fresh {:.1} ms, incremental {:.1} ms (median)",
+        doc.len(),
+        median(&cold),
+        median(&warm)
+    );
+}
+
 fn main() {
     // Initialize the global logger so that child processes inherit it via fork
     // COW. The returned LogBuffer shares the same Arc as RingLog's internal
     // buffer, which is required for log forwarding to work.
     let log_buffer = mlux::log::init(true, None);
+
+    if std::env::var_os("MLUX_BENCH_REBUILD").is_some() {
+        benchmark_rebuild(&log_buffer);
+        return;
+    }
+    eprint!("test test_renderer::test_incremental_rebuild ... ");
+    test_incremental_rebuild(&log_buffer);
+    eprintln!("ok");
 
     eprint!("test test_renderer::test_fork_render_matches_local ... ");
     test_fork_render_matches_local();

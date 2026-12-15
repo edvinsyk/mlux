@@ -112,8 +112,45 @@ The viewer stays single-threaded so that it can fork the Typst renderer.
   metadata it collects edits and handles quit requests. It lets the current
   build finish before applying the latest pending edit, so repeated edits
   cannot continually restart a slow build. A changed snapshot uses the
-  existing double-buffered reload and tile cache. Typst still lays out
-  the full document on each such build.
+  existing double-buffered reload and tile cache.
+
+## Incremental Typst compilation
+
+This is automatic for editor snapshots and `--watch` changes. Cursor moves
+still skip compilation entirely. No protocol or plugin changes are needed.
+
+For a text edit, mlux keeps the same renderer process. It runs the usual
+isolated Markdown prescan and drains outstanding tile and highlight replies
+before sending the next revision. The renderer reloads local assets and
+regenerates Markdown mappings. It updates the content and sidebar sources
+with Typst's `Source::replace`, which reparses around the changed range.
+Typst can reuse memoized work across calls to `compile`. Each edit ages
+the cache and evicts entries unused for three revisions.
+
+The Markdown conversion, source mapping and tile hashing still process
+the whole document. Changes that alter line wrapping or document-wide
+styles can also require extensive layout work. Timings depend on the edit.
+
+Resize, zoom, local link navigation and an explicit `:reload` start fresh.
+With `--allow-remote-images`, every build follows the original path so URL
+fetching stays in the parent. If an incremental request or build fails,
+mlux retries the current source once in a new renderer. Use `--log FILE`
+and look for `incremental Typst rebuild complete` to verify reuse.
+
+### Benchmark
+
+Run from the checkout with the same profile when comparing results.
+
+```sh
+env MLUX_BENCH_REBUILD=1 cargo test --locked --release --test test_renderer
+```
+
+The benchmark changes one digit in the middle of a 100-section document
+and compares tile hashes with a fresh renderer after each edit. It reports
+median time over eight edits after warmup, from the parent request through
+metadata receipt. It includes the prescan, IPC, layout and tile hashing.
+Font discovery, rasterization, terminal transfer and editor delays are
+outside the measurement. Omit `--release` for a debug build.
 
 ## Verification
 

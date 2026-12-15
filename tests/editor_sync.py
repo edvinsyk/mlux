@@ -61,7 +61,7 @@ wait_for("editor line 101 %-> y=[1-9]")
 assert(select(2,log():gsub("building tiled document","")) == 1)
 vim.api.nvim_buf_set_lines(0, 0, 1, false, {"# Changed while unsaved"})
 vim.cmd("doautocmd TextChangedI")
-wait_for("fork build complete.-fork build complete")
+wait_for("fork build complete.-incremental Typst rebuild complete")
 vim.cmd.MluxStop()
 assert(vim.wait(5000, function() return vim.fn.filereadable(vim.env.DONE) == 1 end))
 """
@@ -77,7 +77,7 @@ def test():
         script = folder / "test.lua"
         script.write_text(LUA)
         log = folder / "viewer.log"
-        env = dict(os.environ, REX_BIN=str(rex), REX_BLOCK="block:123",
+        env = dict(os.environ, RUST_LOG="debug", REX_BIN=str(rex), REX_BLOCK="block:123",
                    DOC=str(doc), LOG=str(log), DONE=str(folder / "done"),
                    SCRIPT=str(Path(__file__).resolve()),
                    PATH=str(Path("target/debug").resolve()) + ":" + os.environ["PATH"])

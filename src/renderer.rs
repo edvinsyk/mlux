@@ -7,11 +7,11 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::compile::LoadedImages;
+use crate::compile::{LoadedImages, Prescan};
 use crate::fork_sandbox::{SandboxConfig, TypedReader, TypedWriter, fork_sandboxed};
 use crate::frame::{DocumentMeta, HighlightRect, HighlightSpec, TilePngs};
 use crate::log::{LogBuffer, LogEntry};
-use crate::pipeline::{BuildParams, compile_and_dump, compile_and_tile};
+use crate::pipeline::{BuildParams, CompilationCache, compile_and_dump, compile_and_tile};
 
 pub use crate::fork_sandbox::ChildProcess;
 
@@ -22,6 +22,7 @@ pub use crate::fork_sandbox::ChildProcess;
 /// Request from parent to child.
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Rebuild { markdown: String, prescan: Prescan },
     RenderTile(usize),
     FindHighlightRects { idx: usize, spec: HighlightSpec },
     Shutdown,
@@ -74,18 +75,50 @@ pub struct TileRenderer {
     tx: TypedWriter<Request>,
     rx: TypedReader<ChildMessage>,
     log_buffer: LogBuffer,
+    no_sandbox: bool,
+    allow_remote_images: bool,
+    awaiting_meta: bool,
+    outstanding: usize,
 }
 
 impl TileRenderer {
-    /// Receive the initial metadata response from the child.
+    /// Recompile only the source, keeping the original layout, paths, fonts
+    /// and sandbox. Call wait_for_meta before issuing new tile requests.
+    pub fn rebuild(&mut self, markdown: &str) -> Result<()> {
+        anyhow::ensure!(!self.awaiting_meta, "still waiting for renderer metadata");
+        anyhow::ensure!(
+            !self.allow_remote_images,
+            "remote images require a fresh renderer"
+        );
+        // Preserve the separate deny-all prescan. Never let a renderer
+        // supply a list of URLs to the parent for fetching.
+        let prescan = sandboxed_prescan(markdown, self.no_sandbox, &self.log_buffer)?;
+        // An old PNG may fill the response pipe while a large snapshot fills
+        // the request pipe. Finish every prior response before writing.
+        while self.outstanding > 0 {
+            self.recv()?;
+        }
+        self.tx.send(&Request::Rebuild {
+            markdown: markdown.into(),
+            prescan,
+        })?;
+        self.awaiting_meta = true;
+        Ok(())
+    }
+
+    /// Receive the next metadata response from the child.
     ///
-    /// Must be called exactly once as the first operation after [`build_renderer`].
+    /// Call once after starting the child or sending a rebuild.
     pub fn wait_for_meta(&mut self) -> Result<DocumentMeta> {
+        anyhow::ensure!(self.awaiting_meta, "no pending build");
         match self
             .recv_and_ingest()
             .context("failed to receive metadata from child")?
         {
-            Response::Meta(m) => Ok(m),
+            Response::Meta(m) => {
+                self.awaiting_meta = false;
+                Ok(m)
+            }
             Response::Error(e) => anyhow::bail!("child build error: {e}"),
             _ => anyhow::bail!("unexpected response, expected Meta"),
         }
@@ -93,15 +126,22 @@ impl TileRenderer {
 
     /// Send a tile render request without waiting for the response.
     pub fn send_render_tile(&mut self, idx: usize) -> Result<()> {
-        self.tx.send(&Request::RenderTile(idx))
+        self.send_work(Request::RenderTile(idx))
     }
 
     /// Send a highlight rects request without waiting for the response.
     pub fn send_find_rects(&mut self, idx: usize, spec: &HighlightSpec) -> Result<()> {
-        self.tx.send(&Request::FindHighlightRects {
+        self.send_work(Request::FindHighlightRects {
             idx,
             spec: spec.clone(),
         })
+    }
+
+    fn send_work(&mut self, request: Request) -> Result<()> {
+        anyhow::ensure!(!self.awaiting_meta, "still waiting for renderer metadata");
+        self.tx.send(&request)?;
+        self.outstanding += 1;
+        Ok(())
     }
 
     /// Non-blocking receive. Returns `Ok(None)` if no data is ready.
@@ -114,7 +154,10 @@ impl TileRenderer {
 
     /// Blocking receive. Waits for the next response from the child.
     pub fn recv(&mut self) -> Result<TileResponse> {
-        match self.recv_and_ingest()? {
+        anyhow::ensure!(self.outstanding > 0, "no pending tile or highlight");
+        let response = self.recv_and_ingest()?;
+        self.outstanding -= 1;
+        match response {
             Response::Tile { idx, pngs } => Ok(TileResponse::Tile { idx, pngs }),
             Response::Rects { idx, rects } => Ok(TileResponse::Rects { idx, rects }),
             Response::Error(e) => anyhow::bail!("{e}"),
@@ -161,9 +204,9 @@ impl TileRenderer {
         match poll(&mut fds, PollTimeout::ZERO) {
             Ok(n) => {
                 n > 0
-                    && fds[0]
-                        .revents()
-                        .is_some_and(|r| r.contains(PollFlags::POLLIN))
+                    && fds[0].revents().is_some_and(|r| {
+                        r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+                    })
             }
             Err(_) => false,
         }
@@ -198,19 +241,7 @@ fn prepare_remote_images(
     no_sandbox: bool,
     log_buffer: &LogBuffer,
 ) -> Result<(crate::compile::Prescan, LoadedImages)> {
-    use crate::fork_sandbox::fork_compute;
-
-    // Fork 1: prescan under maximum-restriction sandbox (no FS, no network)
-    let prescan_sandbox = if no_sandbox {
-        SandboxConfig::Disabled
-    } else {
-        SandboxConfig::deny_all()
-    };
-    // The forked child inherits this borrow via copy-on-write. No worker
-    // thread or deferred callback outlives the borrowed build parameters.
-    let prescan_result = fork_compute(prescan_sandbox, log_buffer, || {
-        crate::compile::prescan(&params.markdown)
-    })?;
+    let prescan_result = sandboxed_prescan(&params.markdown, no_sandbox, log_buffer)?;
     let paths = &prescan_result.image_paths;
 
     // Parent: fetch remote images (trusted side)
@@ -234,6 +265,30 @@ fn prepare_remote_images(
     };
 
     Ok((prescan_result, remote_images))
+}
+
+fn sandboxed_prescan(markdown: &str, no_sandbox: bool, log: &LogBuffer) -> Result<Prescan> {
+    let sandbox = if no_sandbox {
+        SandboxConfig::Disabled
+    } else {
+        SandboxConfig::deny_all()
+    };
+    crate::fork_sandbox::fork_compute(sandbox, log, || crate::compile::prescan(markdown))
+}
+
+fn compile_revision(
+    params: &BuildParams,
+    prescan: &Prescan,
+    remote: LoadedImages,
+    cache: &mut CompilationCache,
+) -> Result<crate::frame::TiledDocument> {
+    let (mut images, errors) =
+        crate::compile::load_images(&prescan.image_paths, params.base_dir.as_deref(), false);
+    for err in &errors {
+        log::warn!("{err}");
+    }
+    images.extend(remote);
+    compile_and_tile(params, prescan, images, cache)
 }
 
 /// Build sandbox config from BuildParams.
@@ -269,21 +324,8 @@ pub fn build_renderer(
             // Discard log entries inherited from the parent via fork COW.
             log_buf.drain();
 
-            // Load local images (Landlock read scope allows git root)
-            let (mut images, errors) = crate::compile::load_images(
-                &prescan.image_paths,
-                params.base_dir.as_deref(),
-                false,
-            );
-            for err in &errors {
-                log::warn!("{err}");
-            }
-
-            // Merge pre-fetched remote images from parent
-            images.extend(remote_images);
-
-            // Font cache inherited from parent via fork COW (static lifetime)
-            let doc = match compile_and_tile(params, &prescan, images) {
+            let mut cache = CompilationCache::default();
+            let mut doc = match compile_revision(params, &prescan, remote_images, &mut cache) {
                 Ok(doc) => doc,
                 Err(e) => {
                     log::error!("child: build failed: {e:#}");
@@ -299,6 +341,8 @@ pub fn build_renderer(
                 return;
             }
 
+            // Allocate an owned parameter set only for a live editor.
+            let mut edited = None;
             // Request loop
             loop {
                 let req = match req_rx.recv() {
@@ -306,6 +350,34 @@ pub fn build_renderer(
                     Err(_) => break, // Parent closed channel
                 };
                 match req {
+                    Request::Rebuild { markdown, prescan } => {
+                        let params = edited.get_or_insert_with(|| params.clone());
+                        params.markdown = markdown;
+                        // Release frame and source references before editing.
+                        drop(doc);
+                        comemo::evict(3);
+                        doc = match compile_revision(
+                            params,
+                            &prescan,
+                            LoadedImages::default(),
+                            &mut cache,
+                        ) {
+                            Ok(doc) => doc,
+                            Err(e) => {
+                                let _ = send_with_logs(
+                                    &mut resp_tx,
+                                    Response::Error(format!("{e:#}")),
+                                    &log_buf,
+                                );
+                                break;
+                            }
+                        };
+                        if send_with_logs(&mut resp_tx, Response::Meta(doc.metadata()), &log_buf)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Request::RenderTile(idx) => {
                         let resp =
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -343,6 +415,10 @@ pub fn build_renderer(
             tx,
             rx,
             log_buffer: log_buffer.clone(),
+            no_sandbox,
+            allow_remote_images: params.allow_remote_images,
+            awaiting_meta: true,
+            outstanding: 0,
         },
         child,
     ))

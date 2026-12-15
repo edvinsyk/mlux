@@ -18,7 +18,8 @@ last commit.
 table of contents, link navigation, and URL picker.
 
 **Editor synchronization** -- Follow the source cursor and preview unsaved Markdown
-through a local Unix socket. See the [Neovim, Rex and protocol guide](docs/editor-sync.md)
+through a local Unix socket. Editor updates and watched file changes reuse
+Typst's incremental parser and compilation cache. See the [Neovim, Rex and protocol guide](docs/editor-sync.md)
 for installation from this branch.
 
 Also includes file watching (`--watch`), automatic dark / light detection,
